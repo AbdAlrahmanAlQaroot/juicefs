@@ -1998,6 +1998,8 @@ func TestShouldRetry(t *testing.T) {
 		want bool
 	}{
 		{nil, false},
+		{context.Canceled, false},
+		{fmt.Errorf("wrapped: %w", context.Canceled), false},
 		{utils.ErrSkipped, false},
 		{utils.ErrExtlink, false},
 		{utils.ErrUnsafeKey, false},
@@ -2016,6 +2018,7 @@ func TestShouldRetry(t *testing.T) {
 		{syscall.EBUSY, true},
 		{syscall.ETIMEDOUT, true},
 		{syscall.EIO, true},
+		{context.DeadlineExceeded, true},
 		{io.EOF, true},
 		{io.ErrUnexpectedEOF, true},
 		{errors.New("unknown"), true},
@@ -2025,4 +2028,106 @@ func TestShouldRetry(t *testing.T) {
 			t.Errorf("shouldRetry(%v) = %v, want %v", c.err, got, c.want)
 		}
 	}
+}
+
+func TestTry(t *testing.T) {
+	t.Run("exhausted skips sleep after last attempt", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			start := time.Now()
+			calls := 0
+			err := try(context.Background(), 3, func() error {
+				calls++
+				return syscall.EPIPE
+			})
+			if !errors.Is(err, syscall.EPIPE) {
+				t.Fatalf("got err %v, want %v", err, syscall.EPIPE)
+			}
+			if calls != 3 {
+				t.Fatalf("calls = %d, want 3", calls)
+			}
+			// 0s after 1st attempt + 1s after 2nd attempt + no sleep after 3rd attempt
+			if elapsed := time.Since(start); elapsed != time.Second {
+				t.Fatalf("elapsed = %v, want 1s", elapsed)
+			}
+		})
+	})
+
+	t.Run("non-retryable returns immediately", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			start := time.Now()
+			calls := 0
+			err := try(context.Background(), 3, func() error {
+				calls++
+				return context.Canceled
+			})
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("got err %v, want %v", err, context.Canceled)
+			}
+			if calls != 1 || time.Since(start) != 0 {
+				t.Fatalf("calls=%d elapsed=%v, want calls=1 elapsed=0", calls, time.Since(start))
+			}
+		})
+	})
+
+	t.Run("canceled before retry", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			stopCtx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			start := time.Now()
+			calls := 0
+			err := try(stopCtx, 3, func() error {
+				calls++
+				cancel()
+				return syscall.ECONNRESET
+			})
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("got err %v, want %v", err, context.Canceled)
+			}
+			if calls != 1 || time.Since(start) != 0 {
+				t.Fatalf("calls=%d elapsed=%v, want calls=1 elapsed=0", calls, time.Since(start))
+			}
+		})
+	})
+
+	t.Run("canceled during backoff", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			stopCtx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			start := time.Now()
+			calls := 0
+			go func() {
+				time.Sleep(100 * time.Millisecond)
+				cancel()
+			}()
+			err := try(stopCtx, 3, func() error {
+				calls++
+				return syscall.ECONNRESET
+			})
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("got err %v, want %v", err, context.Canceled)
+			}
+			if calls != 2 {
+				t.Fatalf("calls = %d, want 2", calls)
+			}
+			if elapsed := time.Since(start); elapsed != 100*time.Millisecond {
+				t.Fatalf("elapsed = %v, want 100ms", elapsed)
+			}
+		})
+	})
+
+	t.Run("succeeds even if canceled during attempt", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			stopCtx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			calls := 0
+			err := try(stopCtx, 3, func() error {
+				calls++
+				cancel()
+				return nil
+			})
+			if err != nil || calls != 1 {
+				t.Fatalf("err=%v calls=%d, want nil, 1", err, calls)
+			}
+		})
+	})
 }

@@ -28,21 +28,24 @@ import (
 	"github.com/juicedata/juicefs/pkg/utils"
 )
 
-func deleteObj(storage object.ObjectStorage, key string, dry bool) error {
-	return deleteObjWithLimit(storage, key, dry, -1)
+func deleteObj(stopCtx context.Context, storage object.ObjectStorage, key string, dry bool) error {
+	return deleteObjWithLimit(stopCtx, storage, key, dry, -1)
 }
 
-func deleteObjWithLimit(storage object.ObjectStorage, key string, dry bool, limit int64) error {
+func deleteObjWithLimit(stopCtx context.Context, storage object.ObjectStorage, key string, dry bool, limit int64) error {
 	if dry {
 		logger.Debugf("Will delete %s from %s", key, storage)
 		deleted.Increment()
 		return nil
 	}
 	start := time.Now()
-	if err := try(3, func() error { return storage.Delete(ctx, key) }); err == nil {
+	if err := try(stopCtx, 3, func() error { return storage.Delete(ctx, key) }); err == nil {
 		deleted.Increment()
 		logger.Debugf("Deleted %s from %s in %s", key, storage, time.Since(start))
 		return nil
+	} else if errors.Is(err, context.Canceled) {
+		logger.Infof("Stopped deleting %s from %s in %s: %s", key, storage, time.Since(start), err)
+		return err
 	} else if limit == 0 {
 		logger.Warnf("Deferring deletion of non-empty directory %s from %s; the object limit may have been reached: %s", key, storage, err)
 		return nil
@@ -138,9 +141,9 @@ func worker(ctx context.Context, tasks chan object.Object, src, dst object.Objec
 
 		switch obj.Size() {
 		case markDeleteSrc:
-			taskErr = deleteObj(src, key, config.Dry)
+			taskErr = deleteObj(ctx, src, key, config.Dry)
 		case markDeleteDst:
-			taskErr = deleteObj(dst, key, config.Dry)
+			taskErr = deleteObj(ctx, dst, key, config.Dry)
 		case markCopyPerms:
 			if config.Dry {
 				logger.Debugf("Will copy permissions for %s", key)
@@ -155,8 +158,10 @@ func worker(ctx context.Context, tasks chan object.Object, src, dst object.Objec
 				break
 			}
 			obj = withoutSize(obj)
-			if equal, err := checkSum(src, dst, key, nil, obj, config); err != nil {
-				failed.Increment()
+			if equal, err := checkSum(ctx, src, dst, key, nil, obj, config); err != nil {
+				if !errors.Is(err, context.Canceled) {
+					failed.Increment()
+				}
 				taskErr = err
 				break
 			} else if equal {
@@ -166,7 +171,7 @@ func worker(ctx context.Context, tasks chan object.Object, src, dst object.Objec
 						srcDelayDel = append(srcDelayDel, key)
 						srcDelayDelMu.Unlock()
 					} else {
-						taskErr = deleteObj(src, key, false)
+						taskErr = deleteObj(ctx, src, key, false)
 					}
 				} else if config.Perms && (!obj.IsSymlink() || !config.Links) {
 					if o, e := dst.Head(context.Background(), key); e == nil {
@@ -201,7 +206,7 @@ func worker(ctx context.Context, tasks chan object.Object, src, dst object.Objec
 			var srcChksum uint32
 
 			if config.Links && obj.IsSymlink() {
-				if err = copyLink(src, dst, key); err != nil {
+				if err = copyLink(ctx, src, dst, key); err != nil && !errors.Is(err, context.Canceled) {
 					logger.Errorf("copy link %s failed: %s", key, err)
 				}
 			} else {
@@ -223,9 +228,13 @@ func worker(ctx context.Context, tasks chan object.Object, src, dst object.Objec
 
 			if err == nil && (config.CheckAll || config.CheckNew) {
 				var equal bool
-				if equal, err = checkSum(src, dst, key, &srcChksum, obj, config); err == nil && !equal {
+				if equal, err = checkSum(ctx, src, dst, key, &srcChksum, obj, config); err == nil && !equal {
 					err = fmt.Errorf("checksums of copied object %s don't match", key)
 				}
+			}
+			if errors.Is(err, context.Canceled) {
+				done()
+				continue
 			}
 			if err == nil {
 				if mc, ok := object.As[object.MtimeChanger](dst); ok {
@@ -250,11 +259,16 @@ func worker(ctx context.Context, tasks chan object.Object, src, dst object.Objec
 					srcDelayDel = append(srcDelayDel, key)
 					srcDelayDelMu.Unlock()
 				} else {
-					taskErr = deleteObj(src, key, false)
+					taskErr = deleteObj(ctx, src, key, false)
 				}
 			}
 		}
 
+		if errors.Is(taskErr, context.Canceled) {
+			// keep it pending in the checkpoint, so it will be resumed by the next run
+			done()
+			continue
+		}
 		trackCheckpointCompletion(key, taskErr, checkpointMgr, config)
 		incrHandled(1)
 		done()
@@ -294,7 +308,7 @@ func checkChange(src, dst object.ObjectStorage, obj object.Object, key string, c
 	}
 }
 
-func copyLink(src object.ObjectStorage, dst object.ObjectStorage, key string) error {
+func copyLink(stopCtx context.Context, src object.ObjectStorage, dst object.ObjectStorage, key string) error {
 	srcSL, ok := object.As[object.SupportSymlink](src)
 	if !ok {
 		return utils.ErrNotSUP
@@ -307,7 +321,7 @@ func copyLink(src object.ObjectStorage, dst object.ObjectStorage, key string) er
 	if err != nil {
 		return err
 	}
-	return try(3, func() (err error) {
+	return try(stopCtx, 3, func() (err error) {
 		// TODO: use relative path based on option
 		if err := dstSL.Symlink(p, key); err != nil {
 			if info, err := dst.Head(ctx, key); err == nil && info.IsSymlink() {

@@ -144,12 +144,12 @@ func (w *withProgress) Read(b []byte) (int, error) {
 	return n, err
 }
 
-func doUploadPart(src, dst object.ObjectStorage, srckey string, off, size int64, key, uploadID string, num int, calChksum bool) (*object.Part, uint32, error) {
+func doUploadPart(stopCtx context.Context, src, dst object.ObjectStorage, srckey string, off, size int64, key, uploadID string, num int, calChksum bool) (*object.Part, uint32, error) {
 	start := time.Now()
 	sz := size
 	var part *object.Part
 	var chksum uint32
-	err := try(3, func() error {
+	err := try(stopCtx, 3, func() error {
 		in, err := src.Get(ctx, srckey, off, sz)
 		if err != nil {
 			return err
@@ -175,8 +175,10 @@ func doUploadPart(src, dst object.ObjectStorage, srckey string, off, size int64,
 		return err
 	})
 	if err != nil {
-		logger.Warnf("Failed to copy data of %s part %d: %s", key, num, err)
-		return nil, 0, fmt.Errorf("part %d: %s", num, err)
+		if !errors.Is(err, context.Canceled) {
+			logger.Warnf("Failed to copy data of %s part %d: %s", key, num, err)
+		}
+		return nil, 0, fmt.Errorf("part %d: %w", num, err)
 	}
 	logger.Debugf("Copied data of %s part %d in %s", key, num, time.Since(start))
 	return part, chksum, nil
@@ -209,18 +211,18 @@ func doCopyRange(stopCtx context.Context, src, dst object.ObjectStorage, key str
 
 	limits := dst.Limits()
 	if size <= 32<<20 || !limits.IsSupportUploadPartCopy {
-		return doUploadPart(src, dst, key, off, size, key, upload.UploadID, num, calChksum)
+		return doUploadPart(stopCtx, src, dst, key, off, size, key, upload.UploadID, num, calChksum)
 	}
 
 	tmpkey := fmt.Sprintf("%s.part%d", key, num)
 	var up *object.MultipartUpload
 	var err error
-	err = try(3, func() error {
+	err = try(stopCtx, 3, func() error {
 		up, err = dst.CreateMultipartUpload(ctx, tmpkey)
 		return err
 	})
 	if err != nil {
-		return nil, 0, fmt.Errorf("range(%d,%d): %s", off, size, err)
+		return nil, 0, fmt.Errorf("range(%d,%d): %w", off, size, err)
 	}
 
 	partSize := choosePartSize(up, size)
@@ -242,10 +244,10 @@ func doCopyRange(stopCtx context.Context, src, dst object.ObjectStorage, key str
 		default:
 		}
 		var chksum uint32
-		parts[i], chksum, err = doUploadPart(src, dst, key, off+int64(i)*partSize, sz, tmpkey, up.UploadID, i, calChksum)
+		parts[i], chksum, err = doUploadPart(stopCtx, src, dst, key, off+int64(i)*partSize, sz, tmpkey, up.UploadID, i, calChksum)
 		if err != nil {
 			dst.AbortUpload(ctx, tmpkey, up.UploadID)
-			return nil, 0, fmt.Errorf("range(%d,%d): %s", off, size, err)
+			return nil, 0, fmt.Errorf("range(%d,%d): %w", off, size, err)
 		}
 		if calChksum {
 			if first {
@@ -257,13 +259,13 @@ func doCopyRange(stopCtx context.Context, src, dst object.ObjectStorage, key str
 		}
 	}
 
-	err = try(3, func() error { return dst.CompleteUpload(ctx, tmpkey, up.UploadID, parts) })
+	err = try(stopCtx, 3, func() error { return dst.CompleteUpload(ctx, tmpkey, up.UploadID, parts) })
 	if err != nil {
 		dst.AbortUpload(ctx, tmpkey, up.UploadID)
-		return nil, 0, fmt.Errorf("multipart: %s", err)
+		return nil, 0, fmt.Errorf("multipart: %w", err)
 	}
 	var part *object.Part
-	err = try(3, func() error {
+	err = try(stopCtx, 3, func() error {
 		part, err = dst.UploadPartCopy(ctx, key, upload.UploadID, num+1, tmpkey, 0, size)
 		return err
 	})
@@ -327,7 +329,7 @@ func doCopyMultiple(stopCtx context.Context, src, dst object.ObjectStorage, key 
 		}
 	}
 	if err == nil {
-		err = try(3, func() error { return dst.CompleteUpload(ctx, key, upload.UploadID, parts) })
+		err = try(stopCtx, 3, func() error { return dst.CompleteUpload(ctx, key, upload.UploadID, parts) })
 	}
 	if err != nil {
 		if uploads == nil {
@@ -366,7 +368,7 @@ func copyData(stopCtx context.Context, src, dst object.ObjectStorage, key string
 		uploads = nil
 	}
 	if size < max(int64(dst.Limits().MinPartSize*2), maxBlock) {
-		err = try(3, func() (err error) {
+		err = try(stopCtx, 3, func() (err error) {
 			srcChksum, err = doCopySingle(src, dst, key, size, calChksum)
 			return
 		})
@@ -387,12 +389,12 @@ func copyData(stopCtx context.Context, src, dst object.ObjectStorage, key string
 			if upload, err = dst.CreateMultipartUpload(ctx, key); err == nil {
 				srcChksum, err = doCopyMultiple(stopCtx, src, dst, key, size, mtime, upload, calChksum, uploads)
 			} else if err == utils.ErrNotSUP {
-				err = try(3, func() (err error) {
+				err = try(stopCtx, 3, func() (err error) {
 					srcChksum, err = doCopySingle(src, dst, key, size, calChksum)
 					return
 				})
 			} else { // other error retry
-				if err = try(2, func() error {
+				if err = try(stopCtx, 2, func() error {
 					upload, err = dst.CreateMultipartUpload(ctx, key)
 					return err
 				}); err == nil {

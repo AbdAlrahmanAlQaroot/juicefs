@@ -18,6 +18,8 @@ package sync
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"io"
@@ -233,10 +235,10 @@ func doCheckSum(src, dst object.ObjectStorage, key string, srcChksumPtr *uint32,
 	return err
 }
 
-func checkSum(src, dst object.ObjectStorage, key string, srcChksum *uint32, obj object.Object, config *Config) (bool, error) {
+func checkSum(stopCtx context.Context, src, dst object.ObjectStorage, key string, srcChksum *uint32, obj object.Object, config *Config) (bool, error) {
 	start := time.Now()
 	var equal bool
-	err := try(3, func() error { return doCheckSum(src, dst, key, srcChksum, obj, config, &equal) })
+	err := try(stopCtx, 3, func() error { return doCheckSum(src, dst, key, srcChksum, obj, config, &equal) })
 	if err == nil {
 		checked.Increment()
 		checkedBytes.IncrInt64(obj.Size())
@@ -245,6 +247,8 @@ func checkSum(src, dst object.ObjectStorage, key string, srcChksum *uint32, obj 
 		} else {
 			logger.Warnf("Checked %s OK (but NOT equal) in %s,", key, time.Since(start))
 		}
+	} else if errors.Is(err, context.Canceled) {
+		logger.Infof("Stopped checking %s in %s: %s", key, time.Since(start), err)
 	} else {
 		logger.Errorf("Failed to check %s in %s: %s", key, time.Since(start), err)
 	}

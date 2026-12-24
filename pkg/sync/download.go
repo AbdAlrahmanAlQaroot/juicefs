@@ -33,7 +33,8 @@ type parallelDownloader struct {
 	fsize      int64
 	blockSize  int64
 	concurrent chan int
-	done       chan struct{}
+	ctx        context.Context
+	cancel     context.CancelFunc
 	buffers    map[int64]*[]byte
 	off        int64
 	err        error
@@ -67,7 +68,7 @@ func (r *parallelDownloader) download() {
 		}
 		select {
 		case r.concurrent <- 1:
-		case <-r.done:
+		case <-r.ctx.Done():
 			return
 		}
 		go func(off int64) {
@@ -81,7 +82,7 @@ func (r *parallelDownloader) download() {
 					limiter.Wait(size)
 				}
 				var in io.ReadCloser
-				e := try(3, func() error {
+				e := try(r.ctx, 3, func() error {
 					var err error
 					in, err = r.src.Get(context.Background(), r.key, off, size)
 					return err
@@ -164,7 +165,7 @@ func (r *parallelDownloader) Close() {
 	if r.buffers == nil {
 		return
 	}
-	close(r.done)
+	r.cancel()
 	for _, p := range r.buffers {
 		downloadBufPool.Put(p)
 		<-r.concurrent
@@ -180,13 +181,15 @@ func newParallelDownloader(store object.ObjectStorage, key string, size int64, b
 	if bSize < 1 {
 		panic("concurrent and blockSize must be positive integer")
 	}
+	dlCtx, cancel := context.WithCancel(context.Background())
 	down := &parallelDownloader{
 		src:        store,
 		key:        key,
 		fsize:      size,
 		blockSize:  bSize,
 		concurrent: concurrent,
-		done:       make(chan struct{}),
+		ctx:        dlCtx,
+		cancel:     cancel,
 		buffers:    make(map[int64]*[]byte),
 	}
 	down.notify = sync.NewCond(down)

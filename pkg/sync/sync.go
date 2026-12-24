@@ -171,7 +171,7 @@ var bufPool = sync.Pool{
 }
 
 func shouldRetry(err error) bool {
-	if err == nil || errors.Is(err, utils.ErrSkipped) || errors.Is(err, utils.ErrExtlink) || errors.Is(err, utils.ErrUnsafeKey) {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, utils.ErrSkipped) || errors.Is(err, utils.ErrExtlink) || errors.Is(err, utils.ErrUnsafeKey) {
 		return false
 	}
 
@@ -193,14 +193,28 @@ func shouldRetry(err error) bool {
 	return true
 }
 
-func try(n int, f func() error) (err error) {
+func try(stopCtx context.Context, n int, f func() error) (err error) {
 	for i := 0; i < n; i++ {
 		err = f()
 		if !shouldRetry(err) {
 			return
 		}
 		logger.Debugf("Try %d failed: %s", i+1, err)
-		time.Sleep(time.Second * time.Duration(i*i))
+		if i+1 >= n {
+			return
+		}
+		if stopCtx.Err() != nil {
+			return stopCtx.Err()
+		}
+		if d := time.Second * time.Duration(i*i); d > 0 {
+			t := time.NewTimer(d)
+			select {
+			case <-stopCtx.Done():
+				t.Stop()
+				return stopCtx.Err()
+			case <-t.C:
+			}
+		}
 	}
 	return
 }
@@ -431,7 +445,7 @@ func Sync(ctx context.Context, src, dst object.ObjectStorage, config *Config) er
 				return fmt.Errorf("permission error encountered while listing source, skipped destination deletions")
 			}
 			if checkpointMgr != nil && !config.Dry {
-				if e := try(3, func() error {
+				if e := try(ctx, 3, func() error {
 					return checkpointMgr.DeleteCheckpoint()
 				}); e != nil {
 					logger.Warnf("Failed to delete checkpoint after completion: %v", e)
@@ -562,7 +576,7 @@ func Sync(ctx context.Context, src, dst object.ObjectStorage, config *Config) er
 			}
 			for i := len(keys) - 1; i >= 0; i-- {
 				incrHandled(1)
-				_ = deleteObjWithLimit(storage, keys[i], config.Dry, config.Limit)
+				_ = deleteObjWithLimit(ctx, storage, keys[i], config.Dry, config.Limit)
 			}
 		}
 		delWg := sync.WaitGroup{}
